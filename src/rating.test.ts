@@ -32,6 +32,16 @@ test('winProbability: тэнцүү = 0.5, монотон, тэгш хэм', () =
   close(winProbability(2345, 2174), 0.728, 0.001);
 });
 
+test('predictProbability: тойргийн даваанд рейтингийн зөрүүнд илүү итгэнэ, тэгш хэм хэвээр', () => {
+  // z = (DR + RR)·Δ/400 — зөвхөн рейтинг
+  close(predictProbability({ rating: 2000 }, { rating: 1600 }, { roundRobin: true }), 1 / (1 + Math.exp(-(PREDICT_WEIGHTS.dr + PREDICT_WEIGHTS.roundRobin))));
+  const fav = predictProbability({ rating: 1900, games: 40 }, { rating: 1700, games: 12 }, { roundRobin: true });
+  assert.ok(fav > predictProbability({ rating: 1900, games: 40 }, { rating: 1700, games: 12 }), 'фаворитын магадлал өснө');
+  close(fav + predictProbability({ rating: 1700, games: 12 }, { rating: 1900, games: 40 }, { roundRobin: true }), 1);
+  // Тэнцүү рейтинг → налуу нөлөөлөхгүй
+  close(predictProbability({ rating: 1800 }, { rating: 1800 }, { roundRobin: true }), 0.5);
+});
+
 test('predictProbability: калибровкдсон таамаг — тэгш хэм, туршлага/амралтын нөлөө, дутуу мэдээлэл', () => {
   // Тэнцүү талууд → 0.5; тэгш хэм
   close(predictProbability({ rating: 1800 }, { rating: 1800 }), 0.5);

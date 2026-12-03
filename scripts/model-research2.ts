@@ -7,6 +7,7 @@
  *   node --max-old-space-size=6144 scripts/model-research2.ts          (бүдүүн тор: хурд + damp)
  *   node --max-old-space-size=6144 scripts/model-research2.ts --fine   (нарийн тор: K0 × b × τ, эцсийн бүтцээр)
  *   node --max-old-space-size=6144 scripts/model-research2.ts --final  (эцсийн загвар: сургалтын цонх, калибровк, PRODUCTION жин)
+ *   node --max-old-space-size=6144 scripts/model-research2.ts --recency (сүүлийн онуудад жин өгөх, хэсгийн калибровк, тойргийн засвар)
  *
  * Таамаглалууд:
  *   prov   шинэ бөхийн рейтинг хурдан сурах (K_i = 64·(1 + b·τ/(τ+g_i))) — цөөн барилдсан бөхийг
@@ -56,8 +57,9 @@ const ageAt = (wid: string, t: number): number | undefined => {
 interface Variant { name: string; k0: number; b: number; tau: number; damp: number }
 const FINE = process.argv.includes('--fine');
 const FINAL = process.argv.includes('--final');
+const RECENCY = process.argv.includes('--recency');
 const VARIANTS: Variant[] = [{ name: 'K64 (одоогийн)', k0: 64, b: 0, tau: 1, damp: 0 }];
-if (FINAL) {
+if (FINAL || RECENCY) {
   VARIANTS.push({ name: 'K32 b=3 τ=20', k0: 32, b: 3, tau: 20, damp: 0 });
 } else if (FINE) {
   for (const k0 of [32, 40, 48, 56]) for (const b of [2, 3, 4, 6]) for (const tau of [5, 10, 20]) VARIANTS.push({ name: `K${k0} b=${b} τ=${tau}`, k0, b, tau, damp: 0 });
@@ -79,6 +81,10 @@ const Y = new Float64Array(N);
 const YEAR = new Int16Array(N);
 const GMIN = new Int32Array(N);
 const FMT = new Uint8Array(N); // 0 шигшээ, 1 тойргийн, 2 багийн
+// Хэсгийн калибровк (--recency): тал бүрийн өмнөх барилдаан, нас мэдэгдэх эсэх
+const G1 = new Int32Array(N);
+const G2 = new Int32Array(N);
+const AGEK = new Uint8Array(N);
 
 const elo = VARIANTS.map(() => new Map<string, number>());
 const games = new Map<string, number>();
@@ -115,7 +121,10 @@ for (let i = 0; i < N; i++) {
   if (a1 !== undefined && a2 !== undefined) {
     X.ageLin[i] = (a1 - a2) / 10;
     X.ageQ[i] = ((a1 - 27) ** 2 - (a2 - 27) ** 2) / 100;
+    AGEK[i] = 1;
   }
+  G1[i] = g1;
+  G2[i] = g2;
   const y = b.winner === 1 ? 1 : 0;
   Y[i] = y;
   YEAR[i] = Number(b.date.slice(0, 4));
@@ -187,19 +196,25 @@ function design(m: Model): Float64Array {
   for (let i = 0; i < N; i++) for (let j = 0; j < d; j++) D[i * d + j] = cols[j]!(i);
   return D;
 }
-function fit(D: Float64Array, d: number, rows: Int32Array, lambda = 1e-5): Float64Array {
+/** `sw` — мөр бүрийн жин (глобал индексээр; --recency: сүүлийн онуудад их). Байхгүй бол бүгд 1. */
+function fit(D: Float64Array, d: number, rows: Int32Array, lambda = 1e-5, sw?: Float64Array): Float64Array {
   const w = new Float64Array(d);
-  const n = rows.length;
+  let n = rows.length;
+  if (sw) {
+    n = 0;
+    for (let q = 0; q < rows.length; q++) n += sw[rows[q]!]!;
+  }
   for (let it = 0; it < 25; it++) {
     const H = new Float64Array(d * d);
     const g = new Float64Array(d);
-    for (let q = 0; q < n; q++) {
+    for (let q = 0; q < rows.length; q++) {
       const o = rows[q]! * d;
+      const s = sw ? sw[rows[q]!]! : 1;
       let z = 0;
       for (let j = 0; j < d; j++) z += w[j]! * D[o + j]!;
       const p = 1 / (1 + Math.exp(-z));
-      const wi = p * (1 - p);
-      const e = p - Y[rows[q]!]!;
+      const wi = s * p * (1 - p);
+      const e = s * (p - Y[rows[q]!]!);
       for (let j = 0; j < d; j++) {
         const xj = D[o + j]!;
         g[j] = g[j]! + e * xj;
@@ -241,15 +256,23 @@ const BASE_SLOPES: Ind[] = ['r1', 'late', 'big'];
 const BASE_EXTRAS: Extra[] = ['exp', 'rest', 'ageLin', 'ageQ'];
 
 interface Res { name: string; ll: number[]; mean: number; lowExp: number; rr: number; preds: Float64Array }
-/** Он бүрийг өмнөх онуудаар сургасан жингээр таана; бүх 2020+ барилдааны таамгийг буцаана. */
-function evaluate(m: Model, cap = 1, trainFrom = 0, scale = 1): Res {
+/** Сүүлийн онуудад жин: s = 0.5^((ref − он)/H), H = хагас задрал (жилээр); ∞ бол жингүй (undefined). */
+function recencyWeights(H: number, ref: number): Float64Array | undefined {
+  if (!Number.isFinite(H)) return undefined;
+  const sw = new Float64Array(N);
+  for (let i = 0; i < N; i++) sw[i] = Math.pow(0.5, Math.max(0, ref - YEAR[i]!) / H);
+  return sw;
+}
+
+/** Он бүрийг өмнөх онуудаар сургасан жингээр таана; бүх 2020+ барилдааны таамгийг буцаана. `H` — сүүлийн онуудад жин (--recency). */
+function evaluate(m: Model, cap = 1, trainFrom = 0, scale = 1, H = Infinity): Res {
   const D = design(m);
   const d = 1 + m.slopes.length + m.extras.length;
   const preds = new Float64Array(N);
   const ll: number[] = [];
   let sLow = 0, nLow = 0, sRr = 0, nRr = 0;
   for (const y of FOLDS) {
-    const w = fit(D, d, trainFrom ? select((i) => YEAR[i]! >= trainFrom && YEAR[i]! < y) : trainIdx.get(y)!);
+    const w = fit(D, d, trainFrom ? select((i) => YEAR[i]! >= trainFrom && YEAR[i]! < y) : trainIdx.get(y)!, 1e-5, recencyWeights(H, y - 1));
     if (scale !== 1) for (let j = 0; j < d; j++) w[j] = w[j]! * scale;
     let s = 0;
     const te = testIdx.get(y)!;
@@ -298,6 +321,86 @@ if (FINAL) {
   for (const from of [0, 2015]) {
     const w = fit(D, d, select((i) => YEAR[i]! >= from));
     console.log(`PRODUCTION жин (v4, ${from || 1925}-оос бүх өгөгдөл): ${names.map((n, j) => `${n}=${w[j]!.toFixed(4)}`).join(', ')}`);
+  }
+  console.log(`Нийт ${((performance.now() - t0) / 1000).toFixed(0)} сек`);
+  process.exit(0);
+}
+
+// ── Сүүлийн онуудад жин өгөх + тойргийн засвар (--recency, 2026-12-04) ──
+// Аудит (2026-12-03): 2023–26-д насны гишүүн ахмад фаворитыг дутуу үнэлдэг, 2025–26-д шинэ (≤5)
+// бөхийн эсрэг хэт итгэлтэй — жинг 2015-аас тэгш тохируулснаас хуучин онд таарсан жин үлдсэн байж
+// болзошгүй. Бүтэц v4 хэвээр, зөвхөн сургалтын мөрийн жин өөр. Тойргийн даваанд (зөвхөн 2026, 10
+// тэмцээн) нэг параметртэй хоёр засварыг тэмцээн бүрийг хасаж (LOTO) шалгана.
+if (RECENCY) {
+  const FROM = 2015;
+  const fm: Model = { name: 'v4', v: 1, slopes: ['late', 'tAimag'], extras: ['exp', 'exp20', 'rest', 'ageLin', 'ageQ'] };
+  const HS = [Infinity, 8, 5, 3, 2];
+  const runs = HS.map((H) => ({ ...evaluate(fm, 1, FROM, 1, H), name: Number.isFinite(H) ? `хагас задрал ${H} жил` : 'жингүй (одоогийн v4)' }));
+  const base = runs[0]!;
+  show(`Сүүлийн онуудад жин — сургалт ${FROM}-аас, он бүрийг өмнөх онуудаар`, runs, base);
+
+  // Хэсгийн калибровк: таамаг − бодит (нэгж хувь; + = хэт итгэлтэй), шигшээ, тестийн онуудаар
+  const groups: [string, (i: number, fav1: boolean) => boolean][] = [
+    ['бүгд', () => true],
+    ['фаворит 3–8 ах', (i, f) => AGEK[i] === 1 && (f ? 1 : -1) * X.ageLin[i]! * 10 >= 3 && (f ? 1 : -1) * X.ageLin[i]! * 10 < 8],
+    ['нас ±3', (i) => AGEK[i] === 1 && Math.abs(X.ageLin[i]! * 10) < 3],
+    ['шинэ (≤5) сул тал', (i, f) => (f ? G2[i]! : G1[i]!) <= 5 && (f ? G1[i]! : G2[i]!) > 5],
+  ];
+  const periods: [string, number, number][] = [['2020–22', 2020, 2022], ['2023–24', 2023, 2024], ['2025–26', 2025, 2026]];
+  const head = ['Загвар', ...groups.flatMap(([g]) => periods.map(([p]) => `${g} ${p}`))];
+  const rowsOut = runs.map((r) => [r.name, ...groups.flatMap(([, f]) => periods.map(([, a, b]) => {
+    let n = 0, sp = 0, sh = 0;
+    for (const y of FOLDS) {
+      if (y < a || y > b) continue;
+      for (const i of testIdx.get(y)!) {
+        if (FMT[i] !== 0) continue;
+        const p = r.preds[i]!;
+        const fav1 = p >= 0.5;
+        if (!f(i, fav1)) continue;
+        n += 1; sp += fav1 ? p : 1 - p; sh += fav1 === (Y[i] === 1) ? 1 : 0;
+      }
+    }
+    return n ? (((sp - sh) / n) * 100).toFixed(1) : '—';
+  }))]);
+  console.log('\nХэсгийн калибровк (таамаг − бодит, нэгж хувь; + хэт итгэлтэй, − дутуу итгэлтэй; шигшээ)');
+  console.log(table(head, rowsOut));
+
+  // Тойргийн засвар: (а) бүтэн logit × b, (б) рейтингийн зөрүүний налуу + k (одоогийн late/local шиг)
+  const rrTest = (r: Res) => {
+    const rr = testIdx.get(2026)!.filter((i) => FMT[i] === 1);
+    const tids = [...new Set(Array.from(rr, (i) => clean[i]!.tid))];
+    const lg = (p: number) => Math.log(p / (1 - p));
+    const llOf = (idx: number[], f: (i: number) => number) => idx.reduce((s, i) => { const q = 1 / (1 + Math.exp(-f(i))); return s - Math.log(Math.min(1 - 1e-12, Math.max(1e-12, Y[i] ? q : 1 - q))); }, 0);
+    const scaleF = (b: number) => (i: number) => b * lg(r.preds[i]!);
+    const slopeF = (k: number) => (i: number) => lg(r.preds[i]!) + k * DR[1]![i]!;
+    const grid = (lo: number, hi: number, st: number) => Array.from({ length: Math.round((hi - lo) / st) + 1 }, (_, j) => lo + j * st);
+    const best = (idx: number[], fam: (x: number) => (i: number) => number, xs: number[]) => xs.reduce((bx, x) => (llOf(idx, fam(x)) < llOf(idx, fam(bx)) ? x : bx), xs[0]!);
+    const all = Array.from(rr);
+    const out: string[] = [];
+    for (const [name, fam, xs, id] of [['logit × b', scaleF, grid(0.8, 1.8, 0.02), 1], ['налуу + k', slopeF, grid(-0.5, 1.5, 0.02), 0]] as const) {
+      let l0 = 0, l1 = 0, ok = 0;
+      for (const t of tids) {
+        const te = all.filter((i) => clean[i]!.tid === t);
+        const tr = all.filter((i) => clean[i]!.tid !== t);
+        const x = best(tr, fam, xs);
+        const a = llOf(te, fam(id)), c = llOf(te, fam(x));
+        l0 += a; l1 += c; if (c < a - 1e-12) ok += 1;
+      }
+      out.push(`${name}: LOTO ${(l0 / all.length).toFixed(4)} → ${(l1 / all.length).toFixed(4)}, сайжирсан ${ok}/${tids.length}, бүх өгөгдлөөр ${best(all, fam, xs).toFixed(2)}`);
+    }
+    return `тойргийн ${tids.length} тэмцээн, ${all.length} барилдаан — ${out.join(' · ')}`;
+  };
+  const bestRun = [...runs].sort((a, b) => a.mean - b.mean)[0]!;
+  console.log(`\nТойргийн засвар (2026), ${base.name} дээр: ${rrTest(base)}`);
+  if (bestRun !== base) console.log(`Тойргийн засвар (2026), ${bestRun.name} дээр: ${rrTest(bestRun)}`);
+
+  // PRODUCTION жин: 2015-аас бүх өгөгдөл, жин 2026 оноос тоолно
+  const Dm = design(fm);
+  const d = 1 + fm.slopes.length + fm.extras.length;
+  const names = ['dr', ...fm.slopes, ...fm.extras];
+  for (const H of HS) {
+    const w = fit(Dm, d, select((i) => YEAR[i]! >= FROM), 1e-5, recencyWeights(H, 2026));
+    console.log(`PRODUCTION жин (${Number.isFinite(H) ? `хагас задрал ${H}` : 'жингүй'}): ${names.map((n, j) => `${n}=${w[j]!.toFixed(4)}`).join(', ')}`);
   }
   console.log(`Нийт ${((performance.now() - t0) / 1000).toFixed(0)} сек`);
   process.exit(0);

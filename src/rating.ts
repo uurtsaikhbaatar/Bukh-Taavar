@@ -130,7 +130,7 @@ export function winProbability(ratingA: number, ratingB: number): number {
  *
  *   Δ = (R_A − R_B)/400, R = ТААМГИЙН рейтинг (доорх `fastK` — шинэ бөхөд хурдан сурдаг);
  *       байхгүй бол үндсэн (дэлгэцийн, K=32) рейтинг.
- *   z = (DR + LATE·[шигшээ 4+ даваа] + LOCAL·[аймгийн баяр наадам])·Δ
+ *   z = (DR + LATE·[шигшээ 4+ даваа] + LOCAL·[аймгийн баяр наадам] + RR·[тойргийн даваа])·Δ
  *     + EXP·ln((1+g_A)/(1+g_B)) + EXP20·ln((20+g_A)/(20+g_B))
  *     + REST·ln((1+d_A)/(1+d_B))
  *     + AGE·(нас_A − нас_B)/10 + AGEQ·((нас_A−27)² − (нас_B−27)²)/100
@@ -151,11 +151,21 @@ export function winProbability(ratingA: number, ratingB: number): number {
  *    итгэлтэй байв (devjee-д түүх багатай нутгийн бөхчүүд).
  *  - Шалгаад ХАССАН (нэмэр ≈ 0): нийтийн дээд хязгаар, тэмцээний хэмжээ, финал/хагас шигшээ
  *    шатны налуу, сумын цолтон/залуусын төрөл, өрсөлдөгчийн тодорхойгүй байдлаар сааруулах.
+ *
+ * 2026-12-04 (`model-research2.ts --recency`):
+ *  - Тойргийн даваанд (RR) загвар тогтмол дутуу итгэлтэй байв (2026, 10 тэмцээн, 3 049 барилдаан:
+ *    фаворитын таамаг − бодит −3.2 нэгж хувь). Δ-ийн налууг +0.70 өсгөхөд тэмцээн бүрийг хасаж
+ *    шалгасан log-loss 0.5524 → 0.5478 (10-аас 6 тэмцээнд сайжирсан); бүтэн logit-ийг ×1.22
+ *    үржүүлэх нь сул (0.5511). Тойргийн тэмдэг архивт зөвхөн 2026-д байгаа тул ажиглана.
+ *  - Сүүлийн онуудад илүү жин өгч (хагас задрал 2–8 жил) дахин тохируулах нь нэмэргүй
+ *    (−0.00015, долоон оны 5-д) — насны хазайлт (ахмад фаворит 2023–26-д −2…−3) онуудын жингээс
+ *    биш, гишүүний хэлбэрээс үүдэлтэй бололтой. Хэрэгжүүлээгүй.
  */
 export const PREDICT_WEIGHTS = {
   dr: 2.0238,
   late: -0.2402,
   local: -0.633,
+  roundRobin: 0.7,
   experience: 0.7525,
   experience20: -0.6809,
   rest: -0.0351,
@@ -212,6 +222,8 @@ export interface PredictContext {
   round?: number;
   /** Аймгийн баяр наадам эсэх. */
   local?: boolean;
+  /** Тойргийн даваа эсэх (бүх хослол урьдчилан зарлагддаг; загвар тэнд дутуу итгэлтэй байв). */
+  roundRobin?: boolean;
 }
 
 /** Төрсөн огнооноос нас; «1900-01-01» (мэдэгдэхгүйн тэмдэг) ба 14–65-аас гадуурхийг мэдэгдэхгүй гэж үзнэ. */
@@ -228,6 +240,7 @@ export function predictProbability(a: PredictSide, b: PredictSide, ctx: PredictC
   let slope = W.dr;
   if (ctx.round !== undefined && ctx.round >= LATE_ROUND) slope += W.late;
   if (ctx.local) slope += W.local;
+  if (ctx.roundRobin) slope += W.roundRobin;
   let z = (slope * ((a.fast ?? a.rating) - (b.fast ?? b.rating))) / ELO_SCALE;
   if (a.games !== undefined && b.games !== undefined) {
     const ga = Math.max(0, a.games);

@@ -492,12 +492,14 @@ export class Engine {
   /**
    * Барилдааны таамгийн контекст: даваа, аймгийн баяр наадам эсэх. Давааны гишүүн (4+ даваанд
    * фаворит бага найдвартай) шигшээ хүрээнд л утгатай — тойргийн/багийн «даваа» нь насны
-   * ангилал, үе тул тэнд даваагүй (суурь налуу).
+   * ангилал, үе тул тэнд даваагүй (суурь налуу). Тойргийн даваанд өөрийн налуу (`roundRobin`).
    */
   boutContext(bout: Pick<Bout, 'round' | 'tournamentId'>): PredictContext {
     const t = this.state.tournaments.get(bout.tournamentId);
     const ctx: PredictContext = {};
-    if (!t || Engine.roundInfoOf(t, bout.round).format === 'knockout') ctx.round = bout.round;
+    const format = t ? Engine.roundInfoOf(t, bout.round).format : 'knockout';
+    if (format === 'knockout') ctx.round = bout.round;
+    else if (format === 'round-robin') ctx.roundRobin = true;
     if (t?.kind === LOCAL_NAADAM_KIND) ctx.local = true;
     return ctx;
   }

@@ -778,7 +778,7 @@ test('тойргийн даваа: давааны контекстгүй, гар
   e.createTournament({ id: 't', name: 'Өсвөрийн барилдаан', date: '2026-10-09', rounds: 1, roundInfo: { '1': { format: 'round-robin', name: '15 нас' } } });
   assert.equal(e.isKnockout('t'), false);
   assert.equal(e.roundLabel('t', 1), '15 нас');
-  assert.deepEqual(e.boutContext({ tournamentId: 't', round: 1 }), {}, 'тойргийн даваанд «1-р даваа»-ны налуу хэрэглэхгүй');
+  assert.deepEqual(e.boutContext({ tournamentId: 't', round: 1 }), { roundRobin: true }, 'тойргийн даваанд «1-р даваа»-ны налуу хэрэглэхгүй, тойргийн налуу хэрэглэнэ');
   // Бүх хослол урьдчилан зарлагдана (4 бөх → 6 барилдаан)
   const pairs: [string, string][] = [['a', 'b'], ['a', 'c'], ['a', 'd'], ['b', 'c'], ['b', 'd'], ['c', 'd']];
   const markets = new Map<string, string>();
@@ -815,6 +815,7 @@ test('тойргийн даваа: давааны контекстгүй, гар
 test('өөр төрлийн бөхийн даваа (өвөрмонгол): таавар нээгдэхгүй, үр дүн рейтингт орохгүй', () => {
   const { engine } = seeded();
   engine.createTournament({ id: 't2', name: 'Багийн барилдаан', date: '2026-10-10', rounds: 2, roundInfo: { '1': { format: 'team', name: 'Монгол үндэсний бөх' }, '2': { format: 'team', name: 'Өвөрмонгол бөх', otherStyle: true } } });
+  assert.deepEqual(engine.boutContext({ tournamentId: 't2', round: 1 }), {}, 'багийн даваанд давааны ч, тойргийн ч налуугүй');
   const mn = engine.createBout({ id: 'x1', tournamentId: 't2', round: 1, aId: 'w1', bId: 'w3' });
   assert.ok(mn.market, 'Монгол бөхийн багийн даваанд таавар нээгдэнэ');
   assert.equal(mn.market!.title, 'Багийн барилдаан · Монгол үндэсний бөх: Б.Орхонбаяр — Ц.Тестбөх');
