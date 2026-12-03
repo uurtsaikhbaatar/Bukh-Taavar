@@ -3,8 +3,36 @@ import assert from 'node:assert/strict';
 
 import type { DevjeeStateMatch, DevjeeTournamentState, DevjeeWrestler } from '../src/devjee.ts';
 import { Engine } from '../src/engine.ts';
-import { MemoryLog } from '../src/store.ts';
+import type { BukhEvent } from '../src/events.ts';
+import { MemoryLog, type EventLog } from '../src/store.ts';
 import { declaredRounds, DevjeeSync, shortName, type DevjeeApi } from './devjee-sync.ts';
+
+/**
+ * PostgresLog шиг: `append` дараалалд, `flush` хадгална. Байршуулалтын агшинд шинэ процесс
+ * бичих эрх авахад хуучных нь дараалал хаягддаг — хадгалагдаагүй үйл явдал алдагдана.
+ */
+class QueueLog implements EventLog {
+  readonly saved: BukhEvent[] = [];
+  private queue: BukhEvent[] = [];
+  failNext = 0;
+  append(event: BukhEvent): void {
+    this.queue.push(structuredClone(event));
+  }
+  readAll(): BukhEvent[] {
+    return [...this.saved, ...this.queue].map((e) => structuredClone(e));
+  }
+  get pending(): number {
+    return this.queue.length;
+  }
+  async flush(): Promise<void> {
+    if (this.failNext > 0) {
+      this.failNext -= 1;
+      throw new Error('Neon түр холбогдсонгүй');
+    }
+    this.saved.push(...this.queue);
+    this.queue = [];
+  }
+}
 
 function fakeApi(state: DevjeeTournamentState) {
   const wrestlers: Record<string, DevjeeWrestler> = {
@@ -674,5 +702,81 @@ test('автомат импорт: дундуур тасарсан (sync аса�
   assert.ok(sync.isEnabled('dj-TODAY'));
   assert.equal(engine.tournaments().length, 1, 'тэмцээн давхардахгүй');
   assert.deepEqual(await sync.autoImport(), [], 'асаалттай болсны дараа дахин оролдохгүй');
+  sync.stop();
+});
+
+test('арын давталт: зах зээл хөндөөгүй өөрчлөлт (sync автоматаар унтрах) ч tick-ийн төгсгөлд хадгалагдана', async () => {
+  const run = async (withPersist: boolean) => {
+    const { api } = fakeApi(baseState());
+    const log = new QueueLog();
+    const engine = new Engine(log, { idGen: (() => { let n = 0; return () => `i${++n}`; })(), bracket: false });
+    let now = ON_DAY;
+    let synced = 0;
+    const sync = new DevjeeSync({
+      client: api,
+      engine,
+      log: () => undefined,
+      now: () => now,
+      onSynced: () => void (synced += 1),
+      ...(withPersist ? { persist: () => log.flush() } : {}),
+    });
+    const { tournamentId } = await sync.importTournament('T1', { withRatings: false });
+    await log.flush(); // `onImported` хадгалсан мэт
+    now = ON_DAY + 8 * 24 * 3_600_000; // 7 хоног өнгөрсөн → sync «хугацаа өнгөрсөн» гэж унтарна
+    await sync.tick();
+    sync.stop();
+    return { log, synced, enabled: sync.isEnabled(tournamentId) };
+  };
+  // Засваргүй бол: sync унтарсан боловч `onSynced` дуудагдаагүй тул үйл явдал дараалалд үлдэнэ
+  const before = await run(false);
+  assert.equal(before.enabled, false);
+  assert.equal(before.synced, 0, 'зах зээл өөрчлөгдөөгүй → onSynced дуудагдахгүй');
+  assert.ok(before.log.pending > 0, 'засваргүй бол хадгалагдаагүй үйл явдал үлддэг (байршуулалтад алдагдана)');
+  // Засвартай: tick-ийн төгсгөлд нөхцөлгүй хадгална
+  const after = await run(true);
+  assert.equal(after.enabled, false);
+  assert.equal(after.log.pending, 0, 'tick-ийн дараа дараалал хоосон');
+  const last = after.log.saved.at(-1)!;
+  assert.equal(last.type, 'tournament_updated');
+  assert.deepEqual(last.type === 'tournament_updated' ? last.patch : undefined, { syncEnabled: false });
+});
+
+test('автомат импорт: дундуур тасарсан импортын үйл явдал (тэмцээн үүссэн) ч хадгалагдана', async () => {
+  const { api } = fakeApi(baseState());
+  const client: DevjeeApi = {
+    ...api,
+    home: async () => ({ scheduled: [], home: [{ id: 'T1', name: 'Өнөөдрийн барилдаан', date: '2026-08-20' }] }) as Awaited<ReturnType<DevjeeApi['home']>>,
+    fetchWrestlers: async () => {
+      throw new Error('devjee 503');
+    },
+  };
+  const log = new QueueLog();
+  const engine = new Engine(log, { idGen: (() => { let n = 0; return () => `i${++n}`; })(), bracket: false });
+  const imported: string[] = [];
+  const sync = new DevjeeSync({ client, engine, log: () => undefined, now: () => ON_DAY, onImported: (r) => void imported.push(r.devjeeId), persist: () => log.flush() });
+  assert.deepEqual(await sync.autoImport(), [], 'бөхийн мэдээлэл татагдаагүй → импорт тасарна');
+  assert.deepEqual(imported, [], 'onImported дуудагдаагүй');
+  assert.ok(engine.state.tournaments.has('dj-T1'), 'тэмцээн аль хэдийн үүссэн');
+  assert.equal(log.pending, 0, 'тасарсан импортын үйл явдал ч хадгалагдсан');
+  assert.ok(log.saved.some((e) => e.type === 'tournament_created'));
+  sync.stop();
+});
+
+test('арын давталт: хадгалах алдаа tick-ийг унагаахгүй, үйл явдал дараалалд үлдэж дараагийн давталт хадгална', async () => {
+  const { api } = fakeApi(baseState());
+  const log = new QueueLog();
+  const engine = new Engine(log, { idGen: (() => { let n = 0; return () => `i${++n}`; })(), bracket: false });
+  let now = ON_DAY;
+  const messages: string[] = [];
+  const sync = new DevjeeSync({ client: api, engine, log: (m) => void messages.push(m), now: () => now, persist: () => log.flush() });
+  await sync.importTournament('T1', { withRatings: false });
+  await log.flush();
+  now = ON_DAY + 8 * 24 * 3_600_000;
+  log.failNext = 1;
+  await sync.tick(); // алдаа шидэхгүй
+  assert.ok(messages.some((m) => m.startsWith('лог хадгалах алдаа: Neon')), 'алдаа логт бичигдэнэ');
+  assert.ok(log.pending > 0, 'бичигдээгүй үйл явдал дараалалд үлдсэн');
+  await sync.tick(); // sync унтарсан ч давталт хадгалах дуудлагаа хийнэ
+  assert.equal(log.pending, 0, 'дараагийн давталт хадгалсан');
   sync.stop();
 });

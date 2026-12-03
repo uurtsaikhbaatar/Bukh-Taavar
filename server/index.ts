@@ -94,6 +94,16 @@ async function main(): Promise<void> {
         await flush();
         hub.broadcast('changed', { type: 'changed', at: new Date().toISOString() });
       },
+      // Давталт бүрийн төгсгөлд хадгална (дараалал хоосон бол санд хандахгүй). Бичих эрх
+      // алдсан бол `onFenced` devjee-г аль хэдийн зогсоосон — алдаа биш.
+      persist: async () => {
+        try {
+          await flush();
+        } catch (err) {
+          if (err instanceof WriterFencedError) return;
+          throw err;
+        }
+      },
     });
   }
 

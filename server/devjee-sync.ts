@@ -33,6 +33,13 @@ export interface DevjeeSyncOptions {
   onSynced?: (result: SyncResult) => Promise<void> | void;
   /** Автомат импортын дараа дуудагдана (лог бичих + SSE). */
   onImported?: (result: ImportResult) => Promise<void> | void;
+  /**
+   * Арын давталт (`tick`, `autoImport`) бүрийн төгсгөлд НӨХЦӨЛГҮЙ дуудагдана — лог хадгалах.
+   * `onSynced` зөвхөн зах зээл/барилдаан өөрчлөгдсөн үед дуудагддаг тул sync унтрах, давааны
+   * мэдээлэл, зах зээлгүй барилдааны үр дүн, тасарсан импорт зэрэг үйл явдал санах ойд л үлдэж,
+   * байршуулалтын агшинд (шинэ процесс бичих эрх авахад) алдагддаг байв (2026-12-04).
+   */
+  persist?: () => Promise<void>;
   /** devjee-ийн нүүр хуудсанд гарсан ойрын тэмцээнийг өөрөө импортлох уу (анхдагч: үгүй). */
   autoImport?: boolean;
   /** Автомат импортын давтамж (анхдагч 10 минут). */
@@ -157,6 +164,7 @@ export class DevjeeSync {
   private readonly maxRatingLookups: number;
   private readonly onSynced: ((result: SyncResult) => Promise<void> | void) | undefined;
   private readonly onImported: ((result: ImportResult) => Promise<void> | void) | undefined;
+  private readonly persist: (() => Promise<void>) | undefined;
   private readonly log: (message: string) => void;
   private readonly states = new Map<string, SyncState>();
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -178,6 +186,7 @@ export class DevjeeSync {
     this.maxRatingLookups = options.maxRatingLookups ?? 300;
     this.onSynced = options.onSynced;
     this.onImported = options.onImported;
+    this.persist = options.persist;
     this.log = options.log ?? ((m) => console.log(`[devjee] ${m}`));
     // Engine-д байгаа devjee тэмцээнүүдийг мэднэ; асаалттай байсан sync-ийг сэргээнэ (дахин асахад алдагдахгүй).
     for (const t of this.engine.tournaments()) {
@@ -284,7 +293,20 @@ export class DevjeeSync {
     } finally {
       this.importing = false;
     }
+    // Тасарсан импорт (тэмцээн/бөх нэмэгдээд алдаа гарсан), асах үеийн `autoRepair` г.м
+    // `onImported`/`onSynced` дуудаагүй үйл явдлыг ч хадгална.
+    await this.persistSafely();
     return done;
+  }
+
+  /** `persist`-ийг дуудаж, алдааг логт л бичнэ — үйл явдал дараалалдаа үлдэж дараагийн давталт дахин оролдоно. */
+  private async persistSafely(): Promise<void> {
+    if (!this.persist) return;
+    try {
+      await this.persist();
+    } catch (err) {
+      this.log(`лог хадгалах алдаа: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   /** Импорт дундуур тасарсан мэт: sync унтраалттай, нэг ч барилдаангүй, дуусаагүй. */
@@ -803,6 +825,9 @@ export class DevjeeSync {
           this.log(`sync ${id} алдаа: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
+      // `onSynced` дуудагдаагүй өөрчлөлт (sync унтрах, давааны мэдээлэл, зах зээлгүй үр дүн) ч
+      // хадгалагдана; дараалал хоосон бол санд хандахгүй.
+      await this.persistSafely();
     } finally {
       this.running = false;
     }
